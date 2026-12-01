@@ -276,16 +276,35 @@ func (c *RenderPassCache) createRenderPass(key RenderPassKey) (vk.RenderPass, er
 		}
 	}
 
-	// No explicit subpass dependencies — Vulkan handles implicit ones.
-	// This matches Rust wgpu which doesn't add explicit dependencies.
+	// Order attachment accesses after those of earlier passes. Vulkan's implicit
+	// external dependency has an empty source scope and only exists when the
+	// initial layout changes, so it never covers LoadOpLoad after a StoreOpStore
+	// on the same image. Submit-time tracking cannot help either: both passes can
+	// be in one command buffer. Tile-based GPUs may then load stale tiles.
+	//
+	// Keep this independent of load/store ops: render passes must have identical
+	// dependencies to be compatible with the pipelines used in them.
+	attachmentStages := vk.PipelineStageFlags(vk.PipelineStageColorAttachmentOutputBit |
+		vk.PipelineStageEarlyFragmentTestsBit | vk.PipelineStageLateFragmentTestsBit)
+	attachmentWrites := vk.AccessFlags(vk.AccessColorAttachmentWriteBit |
+		vk.AccessDepthStencilAttachmentWriteBit)
+	dependency := vk.SubpassDependency{
+		SrcSubpass:    vk.SubpassExternal,
+		DstSubpass:    0,
+		SrcStageMask:  attachmentStages,
+		DstStageMask:  attachmentStages,
+		SrcAccessMask: attachmentWrites,
+		DstAccessMask: attachmentWrites | vk.AccessFlags(vk.AccessColorAttachmentReadBit|
+			vk.AccessDepthStencilAttachmentReadBit),
+	}
 	attachmentSlice := attachments[:attachmentCount]
 	createInfo := vk.RenderPassCreateInfo{
 		SType:           vk.StructureTypeRenderPassCreateInfo,
 		AttachmentCount: uint32(attachmentCount),
 		SubpassCount:    1,
 		PSubpasses:      &subpass,
-		DependencyCount: 0,
-		PDependencies:   nil,
+		DependencyCount: 1,
+		PDependencies:   &dependency,
 	}
 	if attachmentCount > 0 {
 		createInfo.PAttachments = &attachmentSlice[0]
@@ -297,6 +316,7 @@ func (c *RenderPassCache) createRenderPass(key RenderPassKey) (vk.RenderPass, er
 	runtime.KeepAlive(colorRefs)
 	runtime.KeepAlive(resolveRefs)
 	runtime.KeepAlive(depthRef)
+	runtime.KeepAlive(dependency)
 	runtime.KeepAlive(createInfo)
 	runtime.KeepAlive(subpass)
 
