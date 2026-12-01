@@ -138,6 +138,36 @@ func (c *RenderPassCache) GetOrCreateFramebuffer(key FramebufferKey) (vk.Framebu
 	return fb, nil
 }
 
+// attachmentDependency orders a render pass's attachment accesses after
+// attachment writes from earlier passes.
+//
+// Vulkan's implicit external dependency has an empty source scope, and only
+// exists when the initial layout changes. It never covers LoadOpLoad after
+// StoreOpStore on the same image. Submit-time tracking does not help when both
+// passes are in one command buffer. Without this dependency, content drawn by
+// the later pass can flicker on mobile GPUs.
+//
+// It must stay the same for every render pass: a pass and the pipelines used in
+// it are only compatible when their dependencies are identical, and they can
+// have different load/store ops.
+func attachmentDependency() vk.SubpassDependency {
+	stages := vk.PipelineStageFlags(vk.PipelineStageColorAttachmentOutputBit |
+		vk.PipelineStageEarlyFragmentTestsBit |
+		vk.PipelineStageLateFragmentTestsBit)
+	writes := vk.AccessFlags(vk.AccessColorAttachmentWriteBit |
+		vk.AccessDepthStencilAttachmentWriteBit)
+	reads := vk.AccessFlags(vk.AccessColorAttachmentReadBit |
+		vk.AccessDepthStencilAttachmentReadBit)
+	return vk.SubpassDependency{
+		SrcSubpass:    vk.SubpassExternal,
+		DstSubpass:    0,
+		SrcStageMask:  stages,
+		DstStageMask:  stages,
+		SrcAccessMask: writes,
+		DstAccessMask: reads | writes,
+	}
+}
+
 // createRenderPass creates a new VkRenderPass.
 //
 // Attachment order (indices must match framebuffer view order):
@@ -276,27 +306,7 @@ func (c *RenderPassCache) createRenderPass(key RenderPassKey) (vk.RenderPass, er
 		}
 	}
 
-	// Order attachment accesses after those of earlier passes. Vulkan's implicit
-	// external dependency has an empty source scope and only exists when the
-	// initial layout changes, so it never covers LoadOpLoad after a StoreOpStore
-	// on the same image. Submit-time tracking cannot help either: both passes can
-	// be in one command buffer. Tile-based GPUs may then load stale tiles.
-	//
-	// Keep this independent of load/store ops: render passes must have identical
-	// dependencies to be compatible with the pipelines used in them.
-	attachmentStages := vk.PipelineStageFlags(vk.PipelineStageColorAttachmentOutputBit |
-		vk.PipelineStageEarlyFragmentTestsBit | vk.PipelineStageLateFragmentTestsBit)
-	attachmentWrites := vk.AccessFlags(vk.AccessColorAttachmentWriteBit |
-		vk.AccessDepthStencilAttachmentWriteBit)
-	dependency := vk.SubpassDependency{
-		SrcSubpass:    vk.SubpassExternal,
-		DstSubpass:    0,
-		SrcStageMask:  attachmentStages,
-		DstStageMask:  attachmentStages,
-		SrcAccessMask: attachmentWrites,
-		DstAccessMask: attachmentWrites | vk.AccessFlags(vk.AccessColorAttachmentReadBit|
-			vk.AccessDepthStencilAttachmentReadBit),
-	}
+	dependency := attachmentDependency()
 	attachmentSlice := attachments[:attachmentCount]
 	createInfo := vk.RenderPassCreateInfo{
 		SType:           vk.StructureTypeRenderPassCreateInfo,
